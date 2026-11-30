@@ -10,6 +10,7 @@ repository, scheduler and use cases are real.
 
 import itertools
 import json
+import os
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -46,6 +47,7 @@ DAY_PICKER = "Select the day for the booking:"
 CLASS_PICKER = "Select the class:"
 NOTICE = "Unfinished /add cancelled."
 EXPIRED = "That class list expired. Please start again with /add"
+SCHEDULE_FAILED = "❌ Couldn't schedule that class. Please try again with /add"
 
 
 # ── Telegram's Bot API, stubbed at the request layer ─────────────────────────
@@ -584,3 +586,55 @@ async def test_a_failed_button_removal_on_tap_still_schedules(
 
     assert _goals(wiring) == [_wod_on_15_june()]
     assert chat.texts()[-1].startswith("✅ Booking scheduled")
+
+
+# ── A failure after a valid tap never reads as an expired list ───────────────
+
+
+@pytest.mark.asyncio
+async def test_a_tap_that_cannot_be_scheduled_says_so(
+    wiring, http_mock, schedule_file, caplog
+):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    os.chmod(schedule_file, 0o444)  # the Booking Goal can't be stored
+    await chat.tap(chat.class_buttons()[0])
+
+    assert chat.texts()[-1] == SCHEDULE_FAILED
+    assert EXPIRED not in chat.texts()
+    assert len(chat.answered_queries()) == 1
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+
+    # The failed run is over: a fresh /add works once storage recovers.
+    os.chmod(schedule_file, 0o644)
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    await chat.tap(chat.class_buttons()[0])
+
+    assert _goals(wiring) == [_wod_on_15_june()]
+
+
+@pytest.mark.asyncio
+async def test_an_undeliverable_confirmation_keeps_the_goal_and_stays_quiet(
+    wiring, http_mock, caplog
+):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    sent_before_tap = len(chat.texts())
+    chat.api.failing.add("sendMessage")
+    await chat.tap(chat.class_buttons()[0])
+
+    assert _goals(wiring) == [_wod_on_15_june()]
+    assert len(chat.answered_queries()) == 1
+    # Only the confirmation was attempted — nothing told the member it expired.
+    attempted = [p["text"] for m, p in chat.api.calls if m == "sendMessage"]
+    assert len(attempted) == sent_before_tap + 1
+    assert attempted[-1].startswith("✅ Booking scheduled")
+    assert any(r.levelname == "ERROR" for r in caplog.records)

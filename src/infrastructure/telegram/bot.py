@@ -49,6 +49,7 @@ _RUN_TOKEN = "run_token"
 _CLASS_MESSAGE = "class_message"
 
 _EXPIRED = "That class list expired. Please start again with /add"
+_SCHEDULE_FAILED = "❌ Couldn't schedule that class. Please try again with /add"
 
 _CONVERSATION_GROUP = -1
 
@@ -310,7 +311,26 @@ class TelegramBot:
             )
             raise ApplicationHandlerStop(SELECTING_CLASS)
 
-        user_id = update.effective_user.id
+        # The tap belongs to this run whatever happens next. An error escaping
+        # here would carry the update on to the expired-list handler, which
+        # would answer the tap again and wrongly call the list expired.
+        context.user_data.clear()
+        try:
+            text = self.__schedule_tapped_class(update.effective_user.id, gym_class)
+        except Exception:
+            logger.exception(
+                "Could not schedule %s at %s", gym_class.name, gym_class.class_start
+            )
+            text = _SCHEDULE_FAILED
+        try:
+            await context.bot.send_message(chat_id=update.effective_chat.id, text=text)
+        except Exception:
+            # The outcome stands either way; only telling the member failed.
+            logger.exception("Could not tell the member how their class tap went")
+        raise ApplicationHandlerStop(ConversationHandler.END)
+
+    def __schedule_tapped_class(self, user_id: int, gym_class: GymClass) -> str:
+        """Schedule the tapped class; the confirmation to show the member."""
         booking_goal = BookingGoal(
             class_start=gym_class.class_start, class_name=gym_class.name
         )
@@ -323,17 +343,12 @@ class TelegramBot:
         who = user.email if user else str(user_id)
         when = booking_goal.class_start.strftime("%d/%m/%Y %H:%M")
         if already_scheduled:
-            text = f"👍 You already had {booking_goal.class_name} on {when} scheduled"
-        else:
-            text = (
-                f"✅ Booking scheduled for {who}\n"
-                f"📅 {when}\n"
-                f"🏋️ {booking_goal.class_name}"
-            )
-        await context.bot.send_message(chat_id=update.effective_chat.id, text=text)
-
-        context.user_data.clear()
-        raise ApplicationHandlerStop(ConversationHandler.END)
+            return f"👍 You already had {booking_goal.class_name} on {when} scheduled"
+        return (
+            f"✅ Booking scheduled for {who}\n"
+            f"📅 {when}\n"
+            f"🏋️ {booking_goal.class_name}"
+        )
 
     @staticmethod
     async def __expired_class_list_handler(
