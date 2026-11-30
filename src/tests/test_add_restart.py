@@ -407,3 +407,173 @@ async def test_a_command_with_no_add_open_sends_no_notice(wiring, http_mock):
 
     assert NOTICE not in chat.texts()
     assert len(chat.texts()) == 2
+
+
+# ── Class buttons from an abandoned /add are removed ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_remove_mid_add_strips_the_class_buttons_and_still_removes(
+    wiring, http_mock
+):
+    from domain.models import BookingGoal
+
+    chat = wiring.chat
+    wiring.repo.add_booking_goal(USER_ID, BookingGoal(*_wod_on_15_june()))
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    await chat.send("/remove 1")
+
+    assert chat.keyboards_stripped() == chat.class_message_ids()
+    assert chat.texts()[-2:] == [
+        NOTICE,
+        "Scheduled booking removed: 15-06-2027 18:30 WOD",
+    ]
+    assert _goals(wiring) == []
+
+
+@pytest.mark.asyncio
+async def test_restarting_add_strips_the_old_class_buttons(wiring, http_mock):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    await chat.send("/add")
+
+    assert chat.keyboards_stripped() == chat.class_message_ids()
+    assert chat.texts()[-1] == DAY_PICKER
+    assert NOTICE not in chat.texts()
+
+
+@pytest.mark.asyncio
+async def test_cancel_strips_the_class_buttons_with_a_single_reply(wiring, http_mock):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    await chat.send("/cancel")
+
+    assert chat.keyboards_stripped() == chat.class_message_ids()
+    assert chat.texts()[-1] == "Booking cancelled."
+    assert NOTICE not in chat.texts()
+
+
+# ── A leftover class button can never create the wrong Booking Goal ──────────
+
+
+@pytest.mark.asyncio
+async def test_a_tap_on_an_older_list_is_rejected_and_the_new_list_still_works(
+    wiring, http_mock
+):
+    """Positions alone would map the old tap onto the new Timetable's class."""
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("0730_60", "OPEN"), ("1830_60", "WOD"))
+    _serve_timetable(http_mock, ("0900_60", "GYMNASTIC"), ("2000_60", "HYROX"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    old_wod = chat.class_buttons(0)[1]
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    stripped_before_tap = len(chat.keyboards_stripped())
+
+    await chat.tap(old_wod)
+
+    assert _goals(wiring) == []
+    assert chat.texts()[-1] == EXPIRED
+    assert chat.keyboards_stripped()[stripped_before_tap:] == [old_wod["message_id"]]
+    assert len(chat.answered_queries()) == 1
+
+    await chat.tap(chat.class_buttons(1)[0])
+
+    assert _goals(wiring) == [(datetime(2027, 6, 15, 9, 0), "GYMNASTIC")]
+
+
+@pytest.mark.asyncio
+async def test_a_class_tap_with_no_add_open_says_the_list_expired(wiring, http_mock):
+    """As after a restart: Telegram still shows buttons the bot has forgotten."""
+    chat = wiring.chat
+    leftover = {"callback_data": "0", "message_id": 999}
+
+    await chat.tap(leftover)
+
+    assert chat.texts() == [EXPIRED]
+    assert chat.keyboards_stripped() == [999]
+    assert len(chat.answered_queries()) == 1
+    assert _goals(wiring) == []
+
+
+@pytest.mark.asyncio
+async def test_a_leftover_tap_while_picking_a_day_keeps_the_add_going(
+    wiring, http_mock
+):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.tap({"callback_data": "0", "message_id": 999})
+    await chat.send(DAY_BUTTON)
+    await chat.tap(chat.class_buttons()[0])
+
+    assert EXPIRED in chat.texts()
+    assert _goals(wiring) == [_wod_on_15_june()]
+
+
+@pytest.mark.asyncio
+async def test_a_completed_add_leaves_no_expiry_message(wiring, http_mock):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    await chat.tap(chat.class_buttons()[0])
+
+    assert EXPIRED not in chat.texts()
+    assert chat.keyboards_stripped() == chat.class_message_ids()
+
+
+# ── Removing buttons is cosmetic: a failure never blocks the member ──────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interruption, reply",
+    [
+        ("/schedule", "You don't have any class booking scheduled yet"),
+        ("/add", DAY_PICKER),
+    ],
+)
+async def test_a_failed_button_removal_is_logged_and_the_member_carries_on(
+    wiring, http_mock, caplog, interruption, reply
+):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    chat.api.failing.add("editMessageReplyMarkup")
+    await chat.send(interruption)
+
+    assert chat.texts()[-1] == reply
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert any("message to edit not found" in r.getMessage().lower() for r in warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_button_removal_on_tap_still_schedules(
+    wiring, http_mock, caplog
+):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    chat.api.failing.add("editMessageReplyMarkup")
+    await chat.tap(chat.class_buttons()[0])
+
+    assert _goals(wiring) == [_wod_on_15_june()]
+    assert chat.texts()[-1].startswith("✅ Booking scheduled")

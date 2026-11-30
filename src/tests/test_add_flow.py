@@ -164,8 +164,20 @@ async def _pick_day(bot, mocker, context):
 
 
 async def _tap_class(bot, mocker, context, index):
-    update = _update(mocker, callback_data=str(index))
-    state = await bot._TelegramBot__class_selected_handler(update, context)
+    """Tap a button of the class list the bot just sent.
+
+    A handled tap raises ApplicationHandlerStop so the update stops travelling
+    to later handler groups; the routing itself is covered in test_add_restart.
+    """
+    from telegram.ext import ApplicationHandlerStop
+
+    markup = context.bot.send_message.call_args.kwargs["reply_markup"]
+    callback_data = markup.inline_keyboard[index][0].callback_data
+    update = _update(mocker, callback_data=callback_data)
+    try:
+        state = await bot._TelegramBot__class_selected_handler(update, context)
+    except ApplicationHandlerStop as stop:
+        state = stop.state
     return state, update
 
 
@@ -329,21 +341,6 @@ async def test_scheduling_the_same_class_twice_is_told_not_failed(
     assert len(json_repo.get_user(USER_ID).booking_goals) == 1
     assert len(jobs) == 1
     assert "already had" in _sent_texts(second)[-1].lower()
-
-
-@pytest.mark.asyncio
-async def test_a_callback_with_no_remaining_list_says_it_expired(wiring, mocker):
-    """user_data is in-memory, so a restart between the two taps empties it."""
-    from telegram.ext import ConversationHandler
-
-    bot, json_repo = wiring.bot, wiring.repo
-    context = _context(mocker)  # nothing stashed — as after a restart
-
-    state, _ = await _tap_class(bot, mocker, context, 0)
-
-    assert state == ConversationHandler.END
-    assert "expired" in _sent_texts(context)[-1].lower()
-    assert json_repo.get_user(USER_ID).booking_goals == []
 
 
 # ── The whole point: what was listed is what gets booked ──────────────────────
