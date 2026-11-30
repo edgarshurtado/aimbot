@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import secrets
+from collections.abc import Awaitable
 from datetime import datetime, timedelta
 
 from telegram import (
@@ -9,8 +11,10 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     ContextTypes,
     CommandHandler,
@@ -35,6 +39,19 @@ SELECTING_DAY, SELECTING_CLASS = range(2)
 # python-telegram-bot's in-memory user_data — no persistence is configured, so a
 # restart between the taps empties it.
 _DAY_CLASSES = "day_classes"
+# Each /add run stamps its class buttons with a short random token, so a tap on a
+# list from an earlier run — or from before a restart, when Telegram still shows
+# buttons the bot has forgotten — is never mapped by position onto the current
+# Timetable. Telegram caps callback data at 64 bytes, so the token stays short.
+_RUN_TOKEN = "run_token"
+# Where the run's class list was posted, so its buttons can be removed if the run
+# ends without a tap. Removing the reply keyboard leaves inline buttons in place.
+_CLASS_MESSAGE = "class_message"
+
+_EXPIRED = "That class list expired. Please start again with /add"
+_SCHEDULE_FAILED = "❌ Couldn't schedule that class. Please try again with /add"
+
+_CONVERSATION_GROUP = -1
 
 
 class TelegramBot:
@@ -74,9 +91,6 @@ class TelegramBot:
         )
 
     def __register_handlers(self) -> None:
-        self.__application.add_handler(CommandHandler("start", self.__start_handler))
-        self.__application.add_handler(CommandHandler("schedule", self.__schedule_handler))
-
         booking_conv = ConversationHandler(
             entry_points=[CommandHandler("add", self.__start_booking_handler)],
             states={
@@ -85,10 +99,25 @@ class TelegramBot:
                 ],
                 SELECTING_CLASS: [CallbackQueryHandler(self.__class_selected_handler)],
             },
-            fallbacks=[CommandHandler("cancel", self.__cancel_booking_handler)],
+            fallbacks=[
+                CommandHandler("cancel", self.__cancel_booking_handler),
+                MessageHandler(filters.COMMAND, self.__interrupted_booking_handler),
+            ],
+            # A second /add starts over instead of being swallowed by the open flow.
+            allow_reentry=True,
         )
-        self.__application.add_handler(booking_conv)
+        # PTB runs at most one handler per group, lowest group first. Putting the
+        # conversation ahead of the plain commands lets it see every update — and
+        # end an unfinished /add — before the command's own handler still answers.
+        self.__application.add_handler(booking_conv, group=_CONVERSATION_GROUP)
+        self.__application.add_handler(CommandHandler("start", self.__start_handler))
+        self.__application.add_handler(CommandHandler("schedule", self.__schedule_handler))
         self.__application.add_handler(CommandHandler("remove", self.__remove_booking_handler))
+        # Only reached by taps no open /add took: the conversation stops the
+        # update from travelling on whenever it handles a tap itself.
+        self.__application.add_handler(
+            CallbackQueryHandler(self.__expired_class_list_handler)
+        )
 
     async def __start_handler(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -141,8 +170,10 @@ class TelegramBot:
         return ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
 
     @staticmethod
-    def __generate_classes_keyboard(classes: list[GymClass]) -> InlineKeyboardMarkup:
-        """One button per real class, identified by its position in the list.
+    def __generate_classes_keyboard(
+        classes: list[GymClass], run_token: str
+    ) -> InlineKeyboardMarkup:
+        """One button per real class, identified by its run and position in the list.
 
         The label carries the start time as well as the name because either alone
         can repeat within a day; it deliberately shows no spot count, which would
@@ -154,7 +185,7 @@ class TelegramBot:
                 [
                     InlineKeyboardButton(
                         f"{gym_class.class_start.strftime('%H:%M')} {gym_class.name}",
-                        callback_data=str(idx),
+                        callback_data=f"{run_token}:{idx}",
                     )
                 ]
                 for idx, gym_class in enumerate(classes)
@@ -171,6 +202,8 @@ class TelegramBot:
                 text="You don't have power here! Ask the master for permission",
             )
             return ConversationHandler.END
+        # Forget anything an abandoned /add left behind.
+        await _end_run(context)
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text="Select the day for the booking:",
@@ -212,11 +245,17 @@ class TelegramBot:
             )
             return ConversationHandler.END
 
+        run_token = secrets.token_hex(4)
         context.user_data[_DAY_CLASSES] = classes
-        await context.bot.send_message(
+        context.user_data[_RUN_TOKEN] = run_token
+        class_message = await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text="Select the class:",
-            reply_markup=self.__generate_classes_keyboard(classes),
+            reply_markup=self.__generate_classes_keyboard(classes, run_token),
+        )
+        context.user_data[_CLASS_MESSAGE] = (
+            class_message.chat_id,
+            class_message.message_id,
         )
         return SELECTING_CLASS
 
@@ -254,23 +293,44 @@ class TelegramBot:
     async def __class_selected_handler(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> int:
+        """Raises ApplicationHandlerStop to end the update here once handled.
+
+        Otherwise the update would travel on to the expired-list handler.
+        """
         query = update.callback_query
         await query.answer()
         # Drop the buttons so the same class can't be tapped twice.
-        await query.edit_message_reply_markup(reply_markup=None)
+        await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
 
-        classes = context.user_data.get(_DAY_CLASSES) or []
-        try:
-            gym_class = classes[int(query.data)]
-        except (ValueError, IndexError):
-            context.user_data.clear()
+        gym_class = _tapped_class(query.data, context.user_data)
+        if gym_class is None:
+            # A list from another run: the current one still works, so keep
+            # waiting for a tap on it.
             await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text="That class list expired. Please start again with /add",
+                chat_id=update.effective_chat.id, text=_EXPIRED
             )
-            return ConversationHandler.END
+            raise ApplicationHandlerStop(SELECTING_CLASS)
 
-        user_id = update.effective_user.id
+        # The tap belongs to this run whatever happens next. An error escaping
+        # here would carry the update on to the expired-list handler, which
+        # would answer the tap again and wrongly call the list expired.
+        context.user_data.clear()
+        try:
+            text = self.__schedule_tapped_class(update.effective_user.id, gym_class)
+        except Exception:
+            logger.exception(
+                "Could not schedule %s at %s", gym_class.name, gym_class.class_start
+            )
+            text = _SCHEDULE_FAILED
+        try:
+            await context.bot.send_message(chat_id=update.effective_chat.id, text=text)
+        except Exception:
+            # The outcome stands either way; only telling the member failed.
+            logger.exception("Could not tell the member how their class tap went")
+        raise ApplicationHandlerStop(ConversationHandler.END)
+
+    def __schedule_tapped_class(self, user_id: int, gym_class: GymClass) -> str:
+        """Schedule the tapped class; the confirmation to show the member."""
         booking_goal = BookingGoal(
             class_start=gym_class.class_start, class_name=gym_class.name
         )
@@ -283,26 +343,47 @@ class TelegramBot:
         who = user.email if user else str(user_id)
         when = booking_goal.class_start.strftime("%d/%m/%Y %H:%M")
         if already_scheduled:
-            text = f"👍 You already had {booking_goal.class_name} on {when} scheduled"
-        else:
-            text = (
-                f"✅ Booking scheduled for {who}\n"
-                f"📅 {when}\n"
-                f"🏋️ {booking_goal.class_name}"
-            )
-        await context.bot.send_message(chat_id=update.effective_chat.id, text=text)
+            return f"👍 You already had {booking_goal.class_name} on {when} scheduled"
+        return (
+            f"✅ Booking scheduled for {who}\n"
+            f"📅 {when}\n"
+            f"🏋️ {booking_goal.class_name}"
+        )
 
-        context.user_data.clear()
-        return ConversationHandler.END
+    @staticmethod
+    async def __expired_class_list_handler(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """A class tap with no /add open, e.g. on buttons left from before a restart."""
+        query = update.callback_query
+        await query.answer()
+        await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=_EXPIRED)
 
     @staticmethod
     async def __cancel_booking_handler(
         update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> int:
-        context.user_data.clear()
+        await _end_run(context)
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text="Booking cancelled.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return ConversationHandler.END
+
+    @staticmethod
+    async def __interrupted_booking_handler(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> int:
+        """Another command arrived mid-/add: end the flow, but leave the command be.
+
+        The command's own handler, in a later group, answers it after this notice.
+        """
+        await _end_run(context)
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="Unfinished /add cancelled.",
             reply_markup=ReplyKeyboardRemove(),
         )
         return ConversationHandler.END
@@ -326,3 +407,40 @@ class TelegramBot:
             chat_id=update.effective_chat.id,
             text=f"Scheduled booking removed: {when} {selected_goal.class_name}",
         )
+
+
+def _tapped_class(callback_data: str, user_data: dict) -> GymClass | None:
+    """The class a tap picked, or None if it came from another run's list."""
+    run_token, _, position = callback_data.partition(":")
+    if run_token != user_data.get(_RUN_TOKEN):
+        return None
+    try:
+        return user_data[_DAY_CLASSES][int(position)]
+    except (KeyError, ValueError, IndexError):
+        return None
+
+
+async def _end_run(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Forget the /add run, removing the buttons of a class list nobody tapped."""
+    class_message = context.user_data.get(_CLASS_MESSAGE)
+    context.user_data.clear()
+    if class_message is not None:
+        chat_id, message_id = class_message
+        await _strip_buttons(
+            context.bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=message_id, reply_markup=None
+            )
+        )
+
+
+async def _strip_buttons(edit: Awaitable[object]) -> None:
+    """Await an edit that removes inline buttons; failing it is only logged.
+
+    The removal is cosmetic — the run token already stops stale buttons from
+    creating a Booking Goal — so it must never block what the member asked for.
+    The edit fails e.g. when the message was deleted or has no buttons left.
+    """
+    try:
+        await edit
+    except BadRequest as exc:
+        logger.warning("Could not remove class buttons: %s", exc)
