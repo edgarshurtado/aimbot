@@ -21,6 +21,7 @@ from telegram.request import BaseRequest
 
 from constants import LOGIN_ENDPOINT, classes_endpoint
 from domain.ports.gym_config import IGymConfig
+from application.use_cases.execute_booking import ExecuteBookingUseCase
 from application.use_cases.list_day_classes import ListDayClassesUseCase
 from application.use_cases.remove_booking import RemoveBookingUseCase
 from application.use_cases.schedule_booking import ScheduleBookingUseCase
@@ -29,6 +30,7 @@ from infrastructure.aimharder.gym_config import IAimHarderGym
 from infrastructure.persistence.json_repository import JsonRepository
 from infrastructure.scheduling.apscheduler import APSchedulerAdapter
 from infrastructure.telegram.bot import TelegramBot
+from infrastructure.telegram.user_notifier import TelegramUserNotifier
 
 USER_ID = 66666666
 BOX_NAME = "themonkeybox"
@@ -38,6 +40,7 @@ AUTH_COOKIE_HEADER = (
     " domain=aimharder.com; path=/; secure; HttpOnly"
 )
 DAY_BUTTON = "15-06 (Tuesday)"
+FIRST_MESSAGE_ID = 1000
 
 DAY_PICKER = "Select the day for the booking:"
 CLASS_PICKER = "Select the class:"
@@ -57,7 +60,7 @@ class FakeTelegramApi(BaseRequest):
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.failing: set[str] = set()
-        self._message_ids = itertools.count(1000)
+        self._message_ids = itertools.count(FIRST_MESSAGE_ID)
 
     @property
     def read_timeout(self) -> float | None:
@@ -188,8 +191,8 @@ class Chat:
     # Plumbing
 
     def _message_id_of(self, sent_params: dict) -> int:
-        # FakeTelegramApi hands out ids in send order, starting at 1000.
-        return 1000 + self.sent().index(sent_params)
+        # FakeTelegramApi hands out ids in send order.
+        return FIRST_MESSAGE_ID + self.sent().index(sent_params)
 
     async def _process(self, payload: dict) -> None:
         if not self._application._initialized:
@@ -257,9 +260,12 @@ def wiring(schedule_file, mocker):
 
     json_repo = JsonRepository(schedule_file)
     factory = AimHarderClientFactory(gym=gym)
-    apscheduler = APSchedulerAdapter(on_job_execute=mocker.Mock())
 
+    # Wired as main.bootstrap() does it; no test starts the scheduler.
     bot = TelegramBot(user_repo=json_repo)
+    notifier = TelegramUserNotifier(send_fn=bot.send_message)
+    execute_uc = ExecuteBookingUseCase(json_repo, json_repo, factory, notifier)
+    apscheduler = APSchedulerAdapter(on_job_execute=execute_uc.execute)
     bot.set_use_cases(
         ScheduleBookingUseCase(json_repo, json_repo, apscheduler, gym_config),
         RemoveBookingUseCase(json_repo, apscheduler),
@@ -545,6 +551,7 @@ async def test_a_completed_add_leaves_no_expiry_message(wiring, http_mock):
     [
         ("/schedule", "You don't have any class booking scheduled yet"),
         ("/add", DAY_PICKER),
+        ("/cancel", "Booking cancelled."),
     ],
 )
 async def test_a_failed_button_removal_is_logged_and_the_member_carries_on(

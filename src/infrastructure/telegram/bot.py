@@ -114,7 +114,9 @@ class TelegramBot:
         self.__application.add_handler(CommandHandler("remove", self.__remove_booking_handler))
         # Only reached by taps no open /add took: the conversation stops the
         # update from travelling on whenever it handles a tap itself.
-        self.__application.add_handler(CallbackQueryHandler(self.__expired_class_list_handler))
+        self.__application.add_handler(
+            CallbackQueryHandler(self.__expired_class_list_handler)
+        )
 
     async def __start_handler(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -250,7 +252,10 @@ class TelegramBot:
             text="Select the class:",
             reply_markup=self.__generate_classes_keyboard(classes, run_token),
         )
-        context.user_data[_CLASS_MESSAGE] = (class_message.chat_id, class_message.message_id)
+        context.user_data[_CLASS_MESSAGE] = (
+            class_message.chat_id,
+            class_message.message_id,
+        )
         return SELECTING_CLASS
 
     async def __fetch_day_classes(
@@ -300,7 +305,9 @@ class TelegramBot:
         if gym_class is None:
             # A list from another run: the current one still works, so keep
             # waiting for a tap on it.
-            await context.bot.send_message(chat_id=update.effective_chat.id, text=_EXPIRED)
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id, text=_EXPIRED
+            )
             raise ApplicationHandlerStop(SELECTING_CLASS)
 
         user_id = update.effective_user.id
