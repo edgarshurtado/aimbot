@@ -86,6 +86,8 @@ class TelegramBot:
                 SELECTING_CLASS: [CallbackQueryHandler(self.__class_selected_handler)],
             },
             fallbacks=[CommandHandler("cancel", self.__cancel_booking_handler)],
+            # A second /add starts over instead of being swallowed by the open flow.
+            allow_reentry=True,
         )
         self.__application.add_handler(booking_conv)
         self.__application.add_handler(CommandHandler("remove", self.__remove_booking_handler))
@@ -171,6 +173,8 @@ class TelegramBot:
                 text="You don't have power here! Ask the master for permission",
             )
             return ConversationHandler.END
+        # Forget anything an abandoned /add left behind.
+        context.user_data.clear()
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text="Select the day for the booking:",
