@@ -36,6 +36,8 @@ SELECTING_DAY, SELECTING_CLASS = range(2)
 # restart between the taps empties it.
 _DAY_CLASSES = "day_classes"
 
+_CONVERSATION_GROUP = -1
+
 
 class TelegramBot:
     def __init__(self, user_repo: IUserRepository) -> None:
@@ -74,9 +76,6 @@ class TelegramBot:
         )
 
     def __register_handlers(self) -> None:
-        self.__application.add_handler(CommandHandler("start", self.__start_handler))
-        self.__application.add_handler(CommandHandler("schedule", self.__schedule_handler))
-
         booking_conv = ConversationHandler(
             entry_points=[CommandHandler("add", self.__start_booking_handler)],
             states={
@@ -85,11 +84,19 @@ class TelegramBot:
                 ],
                 SELECTING_CLASS: [CallbackQueryHandler(self.__class_selected_handler)],
             },
-            fallbacks=[CommandHandler("cancel", self.__cancel_booking_handler)],
+            fallbacks=[
+                CommandHandler("cancel", self.__cancel_booking_handler),
+                MessageHandler(filters.COMMAND, self.__interrupted_booking_handler),
+            ],
             # A second /add starts over instead of being swallowed by the open flow.
             allow_reentry=True,
         )
-        self.__application.add_handler(booking_conv)
+        # PTB runs at most one handler per group, lowest group first. Putting the
+        # conversation ahead of the plain commands lets it see every update — and
+        # end an unfinished /add — before the command's own handler still answers.
+        self.__application.add_handler(booking_conv, group=_CONVERSATION_GROUP)
+        self.__application.add_handler(CommandHandler("start", self.__start_handler))
+        self.__application.add_handler(CommandHandler("schedule", self.__schedule_handler))
         self.__application.add_handler(CommandHandler("remove", self.__remove_booking_handler))
 
     async def __start_handler(
@@ -307,6 +314,22 @@ class TelegramBot:
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text="Booking cancelled.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return ConversationHandler.END
+
+    @staticmethod
+    async def __interrupted_booking_handler(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> int:
+        """Another command arrived mid-/add: end the flow, but leave the command be.
+
+        The command's own handler, in a later group, answers it after this notice.
+        """
+        context.user_data.clear()
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="Unfinished /add cancelled.",
             reply_markup=ReplyKeyboardRemove(),
         )
         return ConversationHandler.END

@@ -329,3 +329,81 @@ async def test_a_second_add_shows_the_day_picker_again(wiring, http_mock):
     await chat.tap(chat.class_buttons()[0])
 
     assert _goals(wiring) == [_wod_on_15_june()]
+
+
+# ── Any other command ends an unfinished /add and still does its job ─────────
+
+
+@pytest.mark.asyncio
+async def test_schedule_mid_add_cancels_it_before_listing_goals(wiring, http_mock):
+    chat = wiring.chat
+
+    await chat.send("/add")
+    await chat.send("/schedule")
+
+    assert chat.texts() == [
+        DAY_PICKER,
+        NOTICE,
+        "You don't have any class booking scheduled yet",
+    ]
+    notice = chat.sent()[1]
+    assert notice["reply_markup"] == {"remove_keyboard": True}
+
+
+@pytest.mark.asyncio
+async def test_add_works_again_after_being_interrupted(wiring, http_mock):
+    chat = wiring.chat
+    _serve_timetable(http_mock, ("1830_60", "WOD"))
+
+    await chat.send("/add")
+    await chat.send("/schedule")
+    await chat.send("/add")
+    await chat.send(DAY_BUTTON)
+    await chat.tap(chat.class_buttons()[0])
+
+    assert _goals(wiring) == [_wod_on_15_june()]
+
+
+@pytest.mark.asyncio
+async def test_a_day_sent_after_the_interruption_is_ignored(wiring, http_mock):
+    """The interrupted /add is over, so its day keyboard no longer does anything."""
+    chat = wiring.chat
+
+    await chat.send("/add")
+    await chat.send("/start")
+    await chat.send(DAY_BUTTON)  # no timetable is served: nothing may fetch one
+
+    assert chat.texts()[:2] == [DAY_PICKER, NOTICE]
+    assert chat.texts()[2].startswith("Welcome to Monkey Aim Bot!")
+    assert len(chat.texts()) == 3
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_command_also_cancels_an_unfinished_add(wiring, http_mock):
+    chat = wiring.chat
+
+    await chat.send("/add")
+    await chat.send("/whatever")
+
+    assert chat.texts() == [DAY_PICKER, NOTICE]
+
+
+@pytest.mark.asyncio
+async def test_cancel_mid_add_sends_only_its_own_reply(wiring, http_mock):
+    chat = wiring.chat
+
+    await chat.send("/add")
+    await chat.send("/cancel")
+
+    assert chat.texts() == [DAY_PICKER, "Booking cancelled."]
+
+
+@pytest.mark.asyncio
+async def test_a_command_with_no_add_open_sends_no_notice(wiring, http_mock):
+    chat = wiring.chat
+
+    await chat.send("/schedule")
+    await chat.send("/start")
+
+    assert NOTICE not in chat.texts()
+    assert len(chat.texts()) == 2
