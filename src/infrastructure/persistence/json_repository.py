@@ -115,9 +115,16 @@ class JsonRepository(IUserRepository, IBookingRepository):
         if raw is None:
             return
         date_str = goal.class_start.strftime(self._DATETIME_FMT)
+        before = raw.get("bookingGoals", [])
         raw["bookingGoals"] = [
             bg
-            for bg in raw.get("bookingGoals", [])
+            for bg in before
             if not (bg["datetime"] == date_str and bg["name"] == goal.class_name)
         ]
-        self._save()
+        try:
+            self._save()
+        except Exception:
+            # Memory never runs ahead of the file: a goal that couldn't be
+            # removed is still the member's goal.
+            raw["bookingGoals"] = before
+            raise

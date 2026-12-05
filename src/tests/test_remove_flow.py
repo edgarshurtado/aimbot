@@ -18,6 +18,7 @@ import responses as rsps_lib
 
 from constants import book_endpoint
 from domain.models import BookingGoal
+from infrastructure.persistence.json_repository import JsonRepository
 from tests.telegram_harness import (
     BOX_NAME,
     CLASS_PICKER,
@@ -72,6 +73,11 @@ def _button(chat, label: str, list_number: int = -1) -> dict:
         b for b in chat.buttons(REMOVE_PICKER, list_number) if b["text"] == label
     ]
     return button
+
+
+def _on_disk(schedule_file) -> list[tuple[datetime, str]]:
+    """What a fresh process would read back, not what the live one remembers."""
+    return goals(JsonRepository(schedule_file))
 
 
 def _assert_only(wiring, remaining) -> None:
@@ -259,6 +265,16 @@ async def test_a_removal_that_cannot_be_saved_says_so(wiring, schedule_file, cap
     assert chat.texts()[-1] == REMOVE_FAILED
     assert len(chat.answered_queries()) == 1
     assert any(r.levelname == "ERROR" for r in caplog.records)
+    # "Probably still there" must be true: the goal is still listed, still
+    # stored and still due to fire, rather than half-removed until a restart.
+    _assert_only(wiring, ALL_GOALS)
+    assert _on_disk(schedule_file) == ALL_GOALS
+
+    await chat.send("/remove")
+    await chat.tap(_button(chat, "18-06-2027 19:00 Halterofilia"))
+
+    _assert_only(wiring, [EARLIEST, LATEST])
+    assert _on_disk(schedule_file) == [EARLIEST, LATEST]
 
 
 # ── /remove and an unfinished /add ────────────────────────────────────────────

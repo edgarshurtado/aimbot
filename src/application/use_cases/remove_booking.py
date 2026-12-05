@@ -13,8 +13,11 @@ class RemoveBookingUseCase:
         self._scheduler = scheduler
 
     def execute(self, user_id: int, booking_goal: BookingGoal) -> None:
+        # The store goes first: if it can't be written, the goal is still listed
+        # and its job still fires, instead of being unscheduled while it lingers
+        # on disk to come back at the next restart.
+        self._booking_repo.remove_booking_goal(user_id, booking_goal)
         try:
             self._scheduler.remove_job(user_id, booking_goal)
         except Exception:
             pass
-        self._booking_repo.remove_booking_goal(user_id, booking_goal)
