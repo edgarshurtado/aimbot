@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from telegram import (
     BotCommand,
+    CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
@@ -60,9 +61,9 @@ _REMOVE_PICKER = "Select the booking to remove:"
 # Marks /remove's callback data, keeping its taps apart from /add's class list.
 _REMOVAL_PREFIX = "rm:"
 _REMOVAL_TAP = f"^{_REMOVAL_PREFIX}"
-# Everything else is /add's: its run-tokened class buttons, and bare positions
-# left on lists from before run tokens existed, which only ever expire.
-_CLASS_TAP = f"^(?!{_REMOVAL_PREFIX})"
+# /add's own callback data: "<run token>:<position>" from its class buttons, or a
+# bare position left on lists from before run tokens existed, which only expires.
+_CLASS_TAP = r"^(?:[0-9a-f]{8}:)?\d+$"
 _GONE = "That booking is no longer scheduled — see /schedule"
 _REMOVE_FAILED = "❌ Couldn't remove that booking. Please try again with /remove"
 
@@ -184,8 +185,7 @@ class TelegramBot:
         query = update.callback_query
         message = update.effective_message
         if query is not None:
-            await query.answer()
-            await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
+            await _dismiss(query)
             text = _NO_POWER
         elif message is not None and filters.COMMAND.check_update(update):
             text = _NO_POWER
@@ -311,7 +311,7 @@ class TelegramBot:
             )
             return ConversationHandler.END
 
-        run_token = secrets.token_hex(4)
+        run_token = secrets.token_hex(4)  # 8 hex digits, as _CLASS_TAP expects
         context.user_data[_DAY_CLASSES] = classes
         context.user_data[_RUN_TOKEN] = run_token
         class_message = await context.bot.send_message(
@@ -364,9 +364,8 @@ class TelegramBot:
         Otherwise the update would travel on to the expired-list handler.
         """
         query = update.callback_query
-        await query.answer()
         # Drop the buttons so the same class can't be tapped twice.
-        await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
+        await _dismiss(query)
 
         gym_class = _tapped_class(query.data, context.user_data)
         if gym_class is None:
@@ -422,8 +421,7 @@ class TelegramBot:
     ) -> None:
         """A class tap with no /add open, e.g. on buttons left from before a restart."""
         query = update.callback_query
-        await query.answer()
-        await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
+        await _dismiss(query)
         await context.bot.send_message(chat_id=update.effective_chat.id, text=_EXPIRED)
 
     @staticmethod
@@ -492,9 +490,8 @@ class TelegramBot:
         visible and can be re-added with /add.
         """
         query = update.callback_query
-        await query.answer()
         # One removal per list, and no double taps.
-        await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
+        await _dismiss(query)
 
         goal = _goal_to_remove(query.data, self.__member(update).booking_goals)
         if goal is None:
@@ -577,6 +574,12 @@ async def _end_run(context: ContextTypes.DEFAULT_TYPE) -> None:
                 chat_id=chat_id, message_id=message_id, reply_markup=None
             )
         )
+
+
+async def _dismiss(query: CallbackQuery) -> None:
+    """Acknowledge a tap and take its message's buttons away."""
+    await query.answer()
+    await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
 
 
 async def _strip_buttons(edit: Awaitable[object]) -> None:

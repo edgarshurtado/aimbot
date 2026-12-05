@@ -13,6 +13,7 @@ from datetime import datetime
 
 import pytest
 
+from infrastructure.persistence.json_repository import JsonRepository
 from tests.telegram_harness import (
     REMOVE_PICKER,
     FakeTelegramApi,
@@ -41,9 +42,9 @@ def wiring(schedule_file, mocker):
     return start_bot(schedule_file, mocker, FakeTelegramApi())
 
 
-def _goals_on_disk(schedule_file, mocker):
+def _goals_on_disk(schedule_file):
     """What a fresh process would read back, not what the live instance remembers."""
-    return goals(start_bot(schedule_file, mocker, FakeTelegramApi()).repo)
+    return goals(JsonRepository(schedule_file))
 
 
 # ── /schedule ─────────────────────────────────────────────────────────────────
@@ -65,13 +66,13 @@ async def test_schedule_lists_booking_goals_soonest_first(wiring):
 
 @pytest.mark.asyncio
 async def test_tapping_the_first_button_removes_the_goal_listed_first(
-    wiring, schedule_file, mocker
+    wiring, schedule_file
 ):
     """Under insertion order this deletes the 22-06 WOD — the member's last class."""
     await wiring.chat.send("/remove")
     await wiring.chat.tap(wiring.chat.buttons(REMOVE_PICKER)[0])
 
-    assert _goals_on_disk(schedule_file, mocker) == [
+    assert _goals_on_disk(schedule_file) == [
         (datetime(2027, 6, 18, 19, 0), "Halterofilia"),
         (datetime(2027, 6, 22, 7, 0), "WOD"),
     ]
@@ -79,13 +80,13 @@ async def test_tapping_the_first_button_removes_the_goal_listed_first(
 
 @pytest.mark.asyncio
 async def test_tapping_the_last_button_removes_the_goal_listed_last(
-    wiring, schedule_file, mocker
+    wiring, schedule_file
 ):
     """The far end of the list, where an off-by-one would still look plausible."""
     await wiring.chat.send("/remove")
     await wiring.chat.tap(wiring.chat.buttons(REMOVE_PICKER)[-1])
 
-    assert _goals_on_disk(schedule_file, mocker) == [
+    assert _goals_on_disk(schedule_file) == [
         (datetime(2027, 6, 15, 10, 0), "WOD"),
         (datetime(2027, 6, 18, 19, 0), "Halterofilia"),
     ]
