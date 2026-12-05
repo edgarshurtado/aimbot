@@ -150,25 +150,27 @@ async def test_cancel_clears_context(telegram_bot, mocker):
 # ── /remove handler ───────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_remove_handler_calls_remove_use_case(telegram_bot, mocker):
+async def test_a_remove_tap_calls_the_remove_use_case_with_the_listed_goal(
+    telegram_bot, mocker
+):
     bot, user_repo, schedule_uc, remove_uc = telegram_bot
-
+    goal = BookingGoal(class_start=datetime(2027, 1, 18, 18, 30), class_name="WOD")
     user_repo.get_user.return_value = User(
-        id=12345,
-        email="a@b.com",
-        password="pw",
-        booking_goals=[
-            BookingGoal(class_start=datetime(2027, 1, 18, 18, 30), class_name="WOD")
-        ],
+        id=12345, email="a@b.com", password="pw", booking_goals=[goal]
     )
-    update = _make_update(12345, mocker)
-    context = _make_context(mocker, args=["1"])
-
-    await bot._TelegramBot__remove_booking_handler(update, context)
-
-    remove_uc.execute.assert_called_once_with(
-        12345, BookingGoal(class_start=datetime(2027, 1, 18, 18, 30), class_name="WOD")
+    list_context = _make_context(mocker, args=["1"])
+    await bot._TelegramBot__remove_booking_handler(
+        _make_update(12345, mocker), list_context
     )
+    markup = list_context.bot.send_message.call_args.kwargs["reply_markup"]
+    [[button]] = markup.inline_keyboard
+
+    tap = _make_update(12345, mocker)
+    tap.callback_query = AsyncMock()
+    tap.callback_query.data = button.callback_data
+    await bot._TelegramBot__removal_tapped_handler(tap, _make_context(mocker))
+
+    remove_uc.execute.assert_called_once_with(12345, goal)
 
 
 # ── Domain objects (not raw dicts) ─────────────────────────────────────────────

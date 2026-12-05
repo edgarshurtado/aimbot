@@ -46,6 +46,7 @@ CLASS_PICKER = "Select the class:"
 NOTICE = "Unfinished /add cancelled."
 EXPIRED = "That class list expired. Please start again with /add"
 NOTHING_SCHEDULED = "You don't have any class booking scheduled yet"
+REMOVE_PICKER = "Select the booking to remove:"
 
 
 # ── Telegram's Bot API, stubbed at the request layer ─────────────────────────

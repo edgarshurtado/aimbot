@@ -15,6 +15,7 @@ from tests.telegram_harness import (
     DAY_PICKER,
     EXPIRED,
     NOTICE,
+    REMOVE_PICKER,
     FakeTelegramApi,
     USER_ID,
     goals,
@@ -173,13 +174,14 @@ async def test_remove_mid_add_strips_the_class_buttons_and_still_removes(
 
     await chat.send("/add")
     await chat.send(DAY_BUTTON)
-    await chat.send("/remove 1")
+    await chat.send("/remove")
 
     assert chat.keyboards_stripped() == chat.class_message_ids()
-    assert chat.texts()[-2:] == [
-        NOTICE,
-        "Scheduled booking removed: 15-06-2027 18:30 WOD",
-    ]
+    assert chat.texts()[-2:] == [NOTICE, REMOVE_PICKER]
+
+    await chat.tap(chat.buttons(REMOVE_PICKER)[0])
+
+    assert chat.texts()[-1] == "Scheduled booking removed: 15-06-2027 18:30 WOD"
     assert _goals(wiring) == []
 
 

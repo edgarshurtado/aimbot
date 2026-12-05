@@ -1,7 +1,8 @@
 import asyncio
+import hashlib
 import logging
 import secrets
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from datetime import datetime, timedelta
 
 from telegram import (
@@ -53,6 +54,17 @@ _CLASS_MESSAGE = "class_message"
 
 _EXPIRED = "That class list expired. Please start again with /add"
 _SCHEDULE_FAILED = "❌ Couldn't schedule that class. Please try again with /add"
+
+_NOTHING_SCHEDULED = "You don't have any class booking scheduled yet"
+_REMOVE_PICKER = "Select the booking to remove:"
+# Marks /remove's callback data, keeping its taps apart from /add's class list.
+_REMOVAL_PREFIX = "rm:"
+_REMOVAL_TAP = f"^{_REMOVAL_PREFIX}"
+# Everything else is /add's: its run-tokened class buttons, and bare positions
+# left on lists from before run tokens existed, which only ever expire.
+_CLASS_TAP = f"^(?!{_REMOVAL_PREFIX})"
+_GONE = "That booking is no longer scheduled — see /schedule"
+_REMOVE_FAILED = "❌ Couldn't remove that booking. Please try again with /remove"
 
 _NO_POWER = "You don't have power here! Ask the master for permission"
 
@@ -122,11 +134,20 @@ class TelegramBot:
                 SELECTING_DAY: [
                     MessageHandler(filters.TEXT & ~filters.COMMAND, self.__day_selected_handler)
                 ],
-                SELECTING_CLASS: [CallbackQueryHandler(self.__class_selected_handler)],
+                SELECTING_CLASS: [
+                    CallbackQueryHandler(
+                        self.__class_selected_handler, pattern=_CLASS_TAP
+                    )
+                ],
             },
             fallbacks=[
                 CommandHandler("cancel", self.__cancel_booking_handler),
                 MessageHandler(filters.COMMAND, self.__interrupted_booking_handler),
+                # A /remove tap ends the run the way a typed command does, and
+                # carries on to the /remove tap handler below.
+                CallbackQueryHandler(
+                    self.__interrupted_booking_handler, pattern=_REMOVAL_TAP
+                ),
             ],
             # A second /add starts over instead of being swallowed by the open flow.
             allow_reentry=True,
@@ -138,10 +159,13 @@ class TelegramBot:
         self.__application.add_handler(CommandHandler("start", self.__start_handler))
         self.__application.add_handler(CommandHandler("schedule", self.__schedule_handler))
         self.__application.add_handler(CommandHandler("remove", self.__remove_booking_handler))
-        # Only reached by taps no open /add took: the conversation stops the
-        # update from travelling on whenever it handles a tap itself.
         self.__application.add_handler(
-            CallbackQueryHandler(self.__expired_class_list_handler)
+            CallbackQueryHandler(self.__removal_tapped_handler, pattern=_REMOVAL_TAP)
+        )
+        # Only reached by class taps no open /add took: the conversation stops
+        # the update from travelling on whenever it handles a tap itself.
+        self.__application.add_handler(
+            CallbackQueryHandler(self.__expired_class_list_handler, pattern=_CLASS_TAP)
         )
 
     async def __registration_gate(
@@ -201,15 +225,12 @@ class TelegramBot:
         user = self.__member(update)
         if not user.booking_goals:
             await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text="You don't have any class booking scheduled yet",
+                chat_id=update.effective_chat.id, text=_NOTHING_SCHEDULED
             )
             return
         response = ""
         for idx, goal in enumerate(user.booking_goals):
-            response += (
-                f"{idx + 1}. {goal.class_start.strftime('%d-%m-%Y %H:%M')} {goal.class_name}\n"
-            )
+            response += f"{idx + 1}. {_goal_label(goal)}\n"
         await context.bot.send_message(chat_id=update.effective_chat.id, text=response)
 
     def __generate_days_keyboard(self) -> ReplyKeyboardMarkup:
@@ -421,9 +442,9 @@ class TelegramBot:
     async def __interrupted_booking_handler(
         update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> int:
-        """Another command arrived mid-/add: end the flow, but leave the command be.
+        """Another command or a /remove tap arrived mid-/add: end the flow only.
 
-        The command's own handler, in a later group, answers it after this notice.
+        The update's own handler, in a later group, answers it after this notice.
         """
         await _end_run(context)
         await context.bot.send_message(
@@ -436,22 +457,59 @@ class TelegramBot:
     async def __remove_booking_handler(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        [idx_str] = context.args
-        idx = int(idx_str) - 1
+        """List the member's goals as buttons, soonest first; arguments are ignored.
 
-        user = self._user_repo.get_user(update.effective_user.id)
-        selected_goal = user.booking_goals[idx]
-        self._remove_uc.execute(update.effective_user.id, selected_goal)
-
-        # Name the deletion: the goals are listed soonest first, so the one that
-        # fires next is always number 1, and a goal firing between /schedule and
-        # /remove shifts every number down by one. Echoing what went is what makes
-        # a mistaken removal visible instead of silent.
-        when = selected_goal.class_start.strftime("%d-%m-%Y %H:%M")
+        Nothing is remembered between the list and the tap: each button carries
+        the goal it names, so any list ever sent keeps working, restarts included.
+        """
+        user = self.__member(update)
+        if not user.booking_goals:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id, text=_NOTHING_SCHEDULED
+            )
+            return
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
-            text=f"Scheduled booking removed: {when} {selected_goal.class_name}",
+            text=_REMOVE_PICKER,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            _goal_label(goal), callback_data=_removal_data(goal)
+                        )
+                    ]
+                    for goal in user.booking_goals
+                ]
+            ),
         )
+
+    async def __removal_tapped_handler(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Remove the goal a /remove button names, if the member still has it.
+
+        No confirmation step: the reply names what went, so a mistaken tap is
+        visible and can be re-added with /add.
+        """
+        query = update.callback_query
+        await query.answer()
+        # One removal per list, and no double taps.
+        await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
+
+        goal = _goal_to_remove(query.data, self.__member(update).booking_goals)
+        if goal is None:
+            # It fired, or a tap on another list already removed it.
+            text = _GONE
+        else:
+            try:
+                self._remove_uc.execute(update.effective_user.id, goal)
+                text = f"Scheduled booking removed: {_goal_label(goal)}"
+            except Exception:
+                logger.exception(
+                    "Could not remove %s at %s", goal.class_name, goal.class_start
+                )
+                text = _REMOVE_FAILED
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=text)
 
 
 async def _register_command_menu(application: Application) -> None:
@@ -462,6 +520,34 @@ async def _register_command_menu(application: Application) -> None:
     and the dev and prod bots can never drift from the handlers.
     """
     await application.bot.set_my_commands(_COMMAND_MENU)
+
+
+def _goal_label(goal: BookingGoal) -> str:
+    """How a goal reads to the member, in /schedule and on /remove's buttons."""
+    return f"{goal.class_start.strftime('%d-%m-%Y %H:%M')} {goal.class_name}"
+
+
+def _removal_data(goal: BookingGoal) -> str:
+    """A /remove button's callback data: the goal itself, not its position.
+
+    The start time and name identify a Gym Class, so a tap is matched by value
+    against the member's schedule as it stands, however it has shifted since.
+    The name travels hashed to stay well under Telegram's 64-byte limit; sha256
+    rather than hash(), which changes between processes and would break lists
+    sent before a restart.
+    """
+    return f"{_REMOVAL_PREFIX}{goal.class_start:%Y%m%d%H%M}:{_name_hash(goal.class_name)}"
+
+
+def _goal_to_remove(
+    callback_data: str, goals: Sequence[BookingGoal]
+) -> BookingGoal | None:
+    """The member's goal a /remove button names, or None if it's gone."""
+    return next((goal for goal in goals if _removal_data(goal) == callback_data), None)
+
+
+def _name_hash(class_name: str) -> str:
+    return hashlib.sha256(class_name.encode()).hexdigest()[:8]
 
 
 def _command_of(text: str) -> str:
@@ -496,11 +582,12 @@ async def _end_run(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def _strip_buttons(edit: Awaitable[object]) -> None:
     """Await an edit that removes inline buttons; failing it is only logged.
 
-    The removal is cosmetic — the run token already stops stale buttons from
-    creating a Booking Goal — so it must never block what the member asked for.
-    The edit fails e.g. when the message was deleted or has no buttons left.
+    The removal is cosmetic — a run token stops stale class buttons from creating
+    a Booking Goal, and a /remove button only ever names its own goal — so it must
+    never block what the member asked for. The edit fails e.g. when the message
+    was deleted or has no buttons left.
     """
     try:
         await edit
     except BadRequest as exc:
-        logger.warning("Could not remove class buttons: %s", exc)
+        logger.warning("Could not remove inline buttons: %s", exc)

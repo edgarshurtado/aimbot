@@ -19,11 +19,13 @@ class BookingGoal:
 class BookingSchedule(Sequence[BookingGoal]):
     """A member's booking goals, soonest first.
 
-    Ordering is the type's job, not each repository's. Callers address goals by
-    position — the number /schedule prints is the number /remove consumes — so a
-    repository handing them back in storage order would silently change what a
-    number means. Constructing a BookingSchedule is the only way to hold a
-    member's goals, and construction sorts, so an unordered one cannot exist.
+    Ordering is the type's job, not each repository's. Members read their goals
+    in this order — /schedule numbers them and /remove lists them as buttons —
+    and expect it to be the order the goals fire in, so a repository handing them
+    back in storage order would silently misreport what comes next. Positions are
+    not an address: /remove identifies a goal by value. Constructing a
+    BookingSchedule is the only way to hold a member's goals, and construction
+    sorts, so an unordered one cannot exist.
 
     Sorting on class_start alone leaves ties in the order given, which is the
     best available answer for two goals sharing a start time — a state aimharder
