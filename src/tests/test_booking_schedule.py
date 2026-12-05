@@ -1,7 +1,7 @@
 """BookingSchedule is the ordering promise made unbreakable.
 
-The bot numbers a member's goals by position — /schedule prints the number that
-/remove consumes — so these tests pin the order down at the type, where no
+The bot shows a member's goals in this order — /schedule numbers them and /remove
+lists them as buttons — so these tests pin the order down at the type, where no
 repository can get it wrong.
 """
 
