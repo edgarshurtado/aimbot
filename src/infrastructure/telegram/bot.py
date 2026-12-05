@@ -5,6 +5,7 @@ from collections.abc import Awaitable
 from datetime import datetime, timedelta
 
 from telegram import (
+    BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
@@ -13,6 +14,7 @@ from telegram import (
 )
 from telegram.error import BadRequest
 from telegram.ext import (
+    Application,
     ApplicationBuilder,
     ApplicationHandlerStop,
     CallbackQueryHandler,
@@ -53,6 +55,15 @@ _SCHEDULE_FAILED = "❌ Couldn't schedule that class. Please try again with /add
 
 _CONVERSATION_GROUP = -1
 
+# Telegram's "/" menu, in display order. /start is left out: Telegram already
+# shows new users a Start button.
+_COMMAND_MENU = [
+    BotCommand("add", "Schedule a class booking"),
+    BotCommand("cancel", "Stop an unfinished /add"),
+    BotCommand("schedule", "List your scheduled bookings"),
+    BotCommand("remove", "Remove a scheduled booking"),
+]
+
 
 class TelegramBot:
     def __init__(self, user_repo: IUserRepository) -> None:
@@ -64,7 +75,12 @@ class TelegramBot:
         self._schedule_uc: ScheduleBookingUseCase | None = None
         self._remove_uc: RemoveBookingUseCase | None = None
         self._list_day_classes_uc: ListDayClassesUseCase | None = None
-        self.__application = ApplicationBuilder().token(get_telegram_token()).build()
+        self.__application = (
+            ApplicationBuilder()
+            .token(get_telegram_token())
+            .post_init(_register_command_menu)
+            .build()
+        )
         self.__register_handlers()
 
     def set_use_cases(
@@ -407,6 +423,16 @@ class TelegramBot:
             chat_id=update.effective_chat.id,
             text=f"Scheduled booking removed: {when} {selected_goal.class_name}",
         )
+
+
+async def _register_command_menu(application: Application) -> None:
+    """Advertise exactly the commands the bot handles, on every start.
+
+    Set with the default scope and no language code, which is the list
+    BotFather's /setcommands edits, so this replaces whatever was set by hand
+    and the dev and prod bots can never drift from the handlers.
+    """
+    await application.bot.set_my_commands(_COMMAND_MENU)
 
 
 def _tapped_class(callback_data: str, user_data: dict) -> GymClass | None:
