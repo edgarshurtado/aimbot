@@ -76,21 +76,6 @@ async def test_start_handler_authorized_user(telegram_bot, mocker):
     assert "Welcome" in call_kwargs.get("text", "")
 
 
-@pytest.mark.asyncio
-async def test_start_handler_unauthorized_user(telegram_bot, mocker):
-    bot, user_repo, schedule_uc, remove_uc = telegram_bot
-
-    user_repo.get_user.return_value = None
-    update = _make_update(99999, mocker)
-    context = _make_context(mocker)
-
-    await bot._TelegramBot__start_handler(update, context)
-
-    context.bot.send_message.assert_called_once()
-    text = context.bot.send_message.call_args.kwargs.get("text", "")
-    assert "power" in text.lower() or "permission" in text.lower()
-
-
 # ── /schedule handler ─────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -132,19 +117,6 @@ async def test_schedule_handler_empty_bookings(telegram_bot, mocker):
 
 
 # ── /add conversation flow ────────────────────────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_add_flow_unauthorized_user(telegram_bot, mocker):
-    bot, user_repo, schedule_uc, remove_uc = telegram_bot
-
-    user_repo.get_user.return_value = None
-    update = _make_update(99999, mocker)
-    context = _make_context(mocker)
-
-    await bot._TelegramBot__start_booking_handler(update, context)
-
-    schedule_uc.execute.assert_not_called()
-
 
 @pytest.mark.asyncio
 async def test_add_flow_invalid_day_retries(telegram_bot, mocker):

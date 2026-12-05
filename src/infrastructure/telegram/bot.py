@@ -22,14 +22,15 @@ from telegram.ext import (
     CommandHandler,
     ConversationHandler,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
 from application.use_cases.list_day_classes import ListDayClassesUseCase
 from application.use_cases.remove_booking import RemoveBookingUseCase
 from application.use_cases.schedule_booking import ScheduleBookingUseCase
-from domain.exceptions import AuthenticationFailed
-from domain.models import BookingGoal, GymClass
+from domain.exceptions import AuthenticationFailed, UserNotFound
+from domain.models import BookingGoal, GymClass, User
 from domain.ports.user_repository import IUserRepository
 from infrastructure.telegram.group_notifier import get_telegram_token
 
@@ -53,6 +54,11 @@ _CLASS_MESSAGE = "class_message"
 _EXPIRED = "That class list expired. Please start again with /add"
 _SCHEDULE_FAILED = "❌ Couldn't schedule that class. Please try again with /add"
 
+_NO_POWER = "You don't have power here! Ask the master for permission"
+
+# PTB runs at most one handler per group, lowest group first. The gate goes
+# first so no other handler ever sees an unregistered user's update.
+_GATE_GROUP = -2
 _CONVERSATION_GROUP = -1
 
 # Telegram's "/" menu, in display order. /start is left out: Telegram already
@@ -107,6 +113,9 @@ class TelegramBot:
         )
 
     def __register_handlers(self) -> None:
+        self.__application.add_handler(
+            TypeHandler(Update, self.__registration_gate), group=_GATE_GROUP
+        )
         booking_conv = ConversationHandler(
             entry_points=[CommandHandler("add", self.__start_booking_handler)],
             states={
@@ -135,20 +144,47 @@ class TelegramBot:
             CallbackQueryHandler(self.__expired_class_list_handler)
         )
 
-    async def __start_handler(
+    async def __registration_gate(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
+        """Stop every command and tap from an unregistered user, with one reply.
+
+        Living in front of every handler, it is the only registration check:
+        a command added later can't forget it. Plain text from strangers is let
+        through untouched, and no handler answers it.
+        """
+        user = update.effective_user
+        if user is None or self._user_repo.get_user(user.id) is not None:
+            return
+
+        query = update.callback_query
+        message = update.effective_message
+        if query is not None:
+            await query.answer()
+            await _strip_buttons(query.edit_message_reply_markup(reply_markup=None))
+            text = _NO_POWER
+        elif message is not None and filters.COMMAND.check_update(update):
+            text = _NO_POWER
+            if _command_of(message.text) == "start":
+                # The id is what the member forwards to the operator to get in.
+                text += f"\n\nYour id is: {user.id}"
+        else:
+            return
+
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=text)
+        raise ApplicationHandlerStop
+
+    def __member(self, update: Update) -> User:
+        """The member behind an update the registration gate let through."""
         user = self._user_repo.get_user(update.effective_user.id)
         if user is None:
-            await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text=(
-                    "You don't have power here! "
-                    "Ask the master for permission\n\nYour id is: "
-                    + str(update.effective_user.id)
-                ),
-            )
-            return
+            raise UserNotFound(f"User {update.effective_user.id} not found")
+        return user
+
+    @staticmethod
+    async def __start_handler(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text=(
@@ -162,8 +198,8 @@ class TelegramBot:
     async def __schedule_handler(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        user = self._user_repo.get_user(update.effective_user.id)
-        if user is None or not user.booking_goals:
+        user = self.__member(update)
+        if not user.booking_goals:
             await context.bot.send_message(
                 chat_id=update.effective_chat.id,
                 text="You don't have any class booking scheduled yet",
@@ -211,13 +247,6 @@ class TelegramBot:
     async def __start_booking_handler(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> int:
-        user = self._user_repo.get_user(update.effective_user.id)
-        if user is None:
-            await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text="You don't have power here! Ask the master for permission",
-            )
-            return ConversationHandler.END
         # Forget anything an abandoned /add left behind.
         await _end_run(context)
         await context.bot.send_message(
@@ -433,6 +462,11 @@ async def _register_command_menu(application: Application) -> None:
     and the dev and prod bots can never drift from the handlers.
     """
     await application.bot.set_my_commands(_COMMAND_MENU)
+
+
+def _command_of(text: str) -> str:
+    """The command a message starts with: "/start@aimbot hi" → "start"."""
+    return text.split()[0].lstrip("/").split("@")[0]
 
 
 def _tapped_class(callback_data: str, user_data: dict) -> GymClass | None:
